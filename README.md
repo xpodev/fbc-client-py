@@ -20,6 +20,7 @@ from Xpo software to the Xpo Feedback Center.
 - [Feedback](#feedback)
 - [Support requests](#support-requests)
 - [Errors and crashes](#errors-and-crashes)
+- [Attachments](#attachments)
 - [Analytics](#analytics)
 - [Checking what a key can do](#checking-what-a-key-can-do)
 - [Error handling](#error-handling)
@@ -35,19 +36,19 @@ Install straight from this repository, pinned to a release tag (needs `git` on t
 machine):
 
 ```bash
-pip install "xpo-feedback @ git+https://github.com/xpodev/fbc-client-py@v0.1.0"
+pip install "xpo-feedback @ git+https://github.com/xpodev/fbc-client-py@v0.2.0"
 ```
 
 In `requirements.txt`:
 
 ```text
-xpo-feedback @ git+https://github.com/xpodev/fbc-client-py@v0.1.0
+xpo-feedback @ git+https://github.com/xpodev/fbc-client-py@v0.2.0
 ```
 
 In `pyproject.toml`:
 
 ```toml
-dependencies = ["xpo-feedback @ git+https://github.com/xpodev/fbc-client-py@v0.1.0"]
+dependencies = ["xpo-feedback @ git+https://github.com/xpodev/fbc-client-py@v0.2.0"]
 ```
 
 The distribution is called `xpo-feedback`; the import name is `xpo_feedback`.
@@ -111,6 +112,7 @@ FeedbackClient(
     environment=None,              # e.g. "production", "staging"; sent with errors
     context=None,                  # dict merged into the context of every report
     timeout=5.0,                   # seconds per HTTP attempt
+    upload_timeout=120.0,          # seconds per attachment upload attempt
     retries=2,                     # extra attempts on network errors, HTTP 429 and 5xx
     max_breadcrumbs=50,            # breadcrumbs kept for the next error report
     analytics_batch_size=20,       # flush analytics when this many are queued (max 100)
@@ -164,7 +166,8 @@ ticket_id = feedback.send_feedback(
 ```
 
 Returns the new ticket's id (a UUID string). Raises `FeedbackError` on failure, so
-you can tell the user (see [Error handling](#error-handling)).
+you can tell the user (see [Error handling](#error-handling)). To send files with it,
+see [Attachments](#attachments).
 
 ## Support requests
 
@@ -179,7 +182,8 @@ feedback.request_support(
 
 Support requests show up in the dashboard's **Support** inbox. Include a way to
 contact the user, or Xpo won't be able to answer. Returns the ticket id; raises
-`FeedbackError` on failure.
+`FeedbackError` on failure. Files can be attached the same way as to
+[feedback](#attachments).
 
 ## Errors and crashes
 
@@ -272,6 +276,69 @@ import threading
 threading.Thread(target=feedback.capture_exception, args=(err,), daemon=True).start()
 ```
 
+## Attachments
+
+Feedback, support requests and error reports can carry files: a screenshot, a log, a
+save file, a replay. **The key needs the `attachments` capability**, which is off
+unless someone turns it on when creating the key in the dashboard. Without it every
+upload fails with 403.
+
+Pass `attachments=` and the client uploads each file after the item is sent. A file is
+a `pathlib.Path` (read from disk) or a `File(data, filename, content_type=None)` with
+bytes or text (sent as UTF-8):
+
+```python
+from pathlib import Path
+from xpo_feedback import File
+
+ticket_id = feedback.send_feedback(
+    "The export is missing the last column",
+    attachments=[Path("export.csv"), File(screenshot_png, "screen.png")],
+)
+
+if ticket_id.failed_attachments:
+    names = ", ".join(f.filename for f in ticket_id.failed_attachments)
+    show(f"Sent, but {names} could not be attached.")
+```
+
+The content type is guessed from the file name (`.png`, `.jpg`, `.txt`, `.log`, `.json`,
+`.zip` and others) when you don't give one. A plain `str`
+is refused with `TypeError`, because it could be a path or the file's text: wrap it in
+`Path(...)` or `File(...)`.
+
+The item is sent first. If it fails, the call raises (or, for errors, returns `None`)
+and no files are sent. Once it is stored, the files are uploaded one at a time. A file
+that fails doesn't raise, because the item itself was sent. `send_feedback` and
+`request_support` return the ticket id as a `str` subclass, `SentItem`, that also
+carries `attachments` (each an `Attachment` with `id`, `filename`, `content_type`,
+`size` and `sha256`) and `failed_attachments` (each a `FailedAttachment` with
+`filename` and its `FeedbackError`). `capture_exception` and `capture_message` take
+`attachments=` too, and only log a file that fails:
+
+```python
+try:
+    run_import(path)
+except Exception:
+    feedback.capture_exception(attachments=[Path("import.log")])
+    raise
+```
+
+To attach a file later, or one at a time, send the item without `attachments` and
+upload to the id it returned:
+
+```python
+ticket_id = feedback.send_feedback("Crashed after the boss fight")
+stored = feedback.upload_attachment("feedback", ticket_id, File(replay_bytes, "run-42.replay"))
+```
+
+`upload_attachment(target, item_id, file)` takes `"feedback"`, `"support"` or
+`"errors"` (with the event id `capture_exception` returned) and raises
+`FeedbackError`. Only the key that sent an item can attach files to it.
+
+The server limits each file to 25 MB, each item to 5 files, and uploads to the first
+day after the item was sent (default settings; see [Limits](#limits)). Each upload
+attempt may take `upload_timeout` seconds (2 minutes by default).
+
 ## Analytics
 
 ```python
@@ -315,8 +382,8 @@ Raises `FeedbackError` on failure (for example, 401 for a revoked key).
 
 | Method | On failure |
 |---|---|
-| `send_feedback`, `request_support`, `key_info` | Raise `FeedbackError` |
-| `capture_exception`, `capture_message` | Return `None` and log a warning |
+| `send_feedback`, `request_support`, `upload_attachment`, `key_info` | Raise `FeedbackError` (a failed attachment of `send_feedback` or `request_support` is listed in `failed_attachments` instead) |
+| `capture_exception`, `capture_message` | Return `None` and log a warning (a failed attachment is only logged) |
 | `track`, `flush`, `close` | Never raise; events are kept for retry or dropped, as described above |
 
 `FeedbackError` has a readable message and `status`, the HTTP status code (`None` when
@@ -339,8 +406,10 @@ except FeedbackError as err:
 | Status | Meaning |
 |---|---|
 | 401 | Missing, invalid or revoked key |
-| 403 | The key lacks the capability, or the request's browser origin isn't allowed for the key |
-| 413 | The request body is too large |
+| 403 | The key lacks the capability, the request's browser origin isn't allowed for the key, or an attachment came more than a day after its item |
+| 404 | Attaching to an item that doesn't exist or was sent with another key |
+| 409 | The item already has the most attachments allowed |
+| 413 | The request body, or an attached file, is too large |
 | 422 | Invalid input (for example, an empty message or a rating outside 1–5); the message says which field |
 | 429 | Rate limited |
 | 5xx | Server problem (already retried) |
@@ -454,7 +523,11 @@ Enforced by the server; values over a limit are rejected with HTTP 422.
 | Breadcrumbs per report | 200 (the client keeps 50 by default) |
 | Breadcrumb message | 2,000 characters (the client truncates longer ones) |
 | Events per batch / event name | 100 / 128 characters |
-| Request body | 512 KB (default server setting) |
+| Request body | 512 KB (default server setting; attachments don't count) |
+| Attachment size | 25 MB per file (default server setting) |
+| Attachments per item | 5 (default server setting) |
+| Attaching after sending | Within a day (default server setting) |
+| Attachment uploads | 30 per minute per key, and per client address for public keys (default server setting) |
 
 Error and event timestamps more than 10 minutes in the future or 30 days in the past
 are replaced with the time the server received them.
@@ -472,10 +545,11 @@ See [Configuration](#configuration) for the arguments.
 |---|---|---|
 | `set_user(id=None, email=None, name=None)` | `None` | No arguments clears the user |
 | `key_info()` | `dict` | Raises `FeedbackError` |
-| `send_feedback(message, *, category=None, rating=None, user=None, context=None, metadata=None)` | Ticket id (`str`) | Raises `FeedbackError` |
-| `request_support(subject, message, *, category=None, user=None, context=None, metadata=None)` | Ticket id (`str`) | Raises `FeedbackError` |
-| `capture_exception(exc=None, *, level="error", fingerprint=None, user=None, context=None, metadata=None)` | Event id (`str`) or `None` | `exc` defaults to the exception being handled; returns `None` if there is none |
-| `capture_message(message, *, level="info", fingerprint=None, user=None, context=None, metadata=None)` | Event id (`str`) or `None` | |
+| `send_feedback(message, *, category=None, rating=None, user=None, context=None, metadata=None, attachments=())` | Ticket id (`SentItem`, a `str`) | Raises `FeedbackError` |
+| `request_support(subject, message, *, category=None, user=None, context=None, metadata=None, attachments=())` | Ticket id (`SentItem`, a `str`) | Raises `FeedbackError` |
+| `upload_attachment(target, item_id, file)` | `Attachment` | Raises `FeedbackError` |
+| `capture_exception(exc=None, *, level="error", fingerprint=None, user=None, context=None, metadata=None, attachments=())` | Event id (`str`) or `None` | `exc` defaults to the exception being handled; returns `None` if there is none |
+| `capture_message(message, *, level="info", fingerprint=None, user=None, context=None, metadata=None, attachments=())` | Event id (`str`) or `None` | |
 | `add_breadcrumb(message, *, category=None, level=None, data=None)` | `None` | |
 | `install_excepthook()` | `None` | Hooks `sys.excepthook` and `threading.excepthook` |
 | `track(name, properties=None, *, user_id=None)` | `None` | Queued |
@@ -489,9 +563,21 @@ on exit.
 
 A dataclass describing the end user.
 
+### `File(data, filename, content_type=None)`
+
+A file to attach: `bytes` or `str` (sent as UTF-8). `File.from_path(path, *,
+filename=None, content_type=None)` reads one from disk.
+
+### `Attachment`, `FailedAttachment`, `SentItem`
+
+`Attachment` is a stored file (`id`, `filename`, `content_type`, `size`, `sha256`).
+`FailedAttachment` is one that wasn't (`filename`, `error`). `SentItem` is the `str`
+id returned by `send_feedback` and `request_support`, with `id`, `attachments` and
+`failed_attachments`.
+
 ### `FeedbackError(message, status=None)`
 
-Raised by `send_feedback`, `request_support` and `key_info`. `status` is the HTTP status
+Raised by `send_feedback`, `request_support`, `upload_attachment` and `key_info`. `status` is the HTTP status
 code, or `None` if the server couldn't be reached.
 
 ### `BreadcrumbHandler(client, level=logging.INFO)`
