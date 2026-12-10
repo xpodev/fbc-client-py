@@ -3,6 +3,8 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import mimetypes
+import os
 import platform
 import random
 import sys
@@ -14,13 +16,14 @@ from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from types import TracebackType
-from typing import Any, Dict, List, Optional, Type
+from typing import Any, Dict, Iterable, List, Optional, Type, Union
 from urllib import error as urlerror
+from urllib import parse as urlparse
 from urllib import request as urlrequest
 
 log = logging.getLogger("xpo_feedback")
 
-_SDK = "xpo-feedback-python/0.1.0"
+_SDK = "xpo-feedback-python/0.2.0"
 _LEVELS = ("fatal", "error", "warning", "info")
 
 
@@ -44,6 +47,118 @@ class User:
         return {k: v for k, v in asdict(self).items() if v is not None}
 
 
+@dataclass
+class File:
+    """A file to attach to feedback, a support request or an error.
+
+    ``data`` is the file's bytes, or text (sent as UTF-8). ``content_type`` defaults to
+    a guess from ``filename``, then ``text/plain`` for text or
+    ``application/octet-stream`` for bytes. To attach a file on disk, pass its path
+    (a ``pathlib.Path``) instead, or use :meth:`File.from_path`.
+    """
+
+    data: Union[bytes, bytearray, memoryview, str]
+    filename: str
+    content_type: Optional[str] = None
+
+    @classmethod
+    def from_path(
+        cls, path: Union[str, "os.PathLike[str]"], *, filename: Optional[str] = None,
+        content_type: Optional[str] = None,
+    ) -> "File":
+        """Read a file from disk. ``filename`` defaults to the path's last part."""
+        with open(path, "rb") as f:
+            data = f.read()
+        return cls(data, filename or os.path.basename(os.fspath(path)), content_type)
+
+    def _encoded(self) -> "tuple[bytes, str]":
+        guessed = _guess_type(self.filename)
+        if isinstance(self.data, str):
+            if not guessed:
+                guessed = "text/plain; charset=utf-8"
+            elif guessed.startswith("text/"):
+                guessed += "; charset=utf-8"
+            return self.data.encode("utf-8"), self.content_type or guessed
+        return bytes(self.data), self.content_type or guessed or "application/octet-stream"
+
+
+#: What ``attachments=`` accepts: a :class:`File`, or the path of a file on disk.
+FileLike = Union[File, "os.PathLike[str]"]
+
+
+@dataclass
+class Attachment:
+    """A file the Feedback Center stored."""
+
+    id: str
+    filename: str
+    content_type: str
+    size: int
+    sha256: str
+
+
+@dataclass
+class FailedAttachment:
+    """A file that could not be attached, and why."""
+
+    filename: str
+    error: FeedbackError
+
+
+class SentItem(str):
+    """The id of the item that was sent (it *is* that id, a ``str``), and its files.
+
+    ``attachments`` lists the files stored; ``failed_attachments`` the ones that were
+    not, each with its :class:`FeedbackError`.
+    """
+
+    attachments: List[Attachment]
+    failed_attachments: List[FailedAttachment]
+
+    def __new__(
+        cls, id: str, attachments: List[Attachment], failed: List[FailedAttachment]
+    ) -> "SentItem":
+        item = super().__new__(cls, id)
+        item.attachments = attachments
+        item.failed_attachments = failed
+        return item
+
+    @property
+    def id(self) -> str:
+        return str(self)
+
+
+def _check_files(files: Iterable[FileLike]) -> List[FileLike]:
+    checked = list(files)
+    for file in checked:
+        # A plain string is ambiguous (a path, or the file's text?), so it is refused.
+        if not isinstance(file, (File, os.PathLike)):
+            raise TypeError(
+                f"Attach a File(...) or a pathlib.Path, not {type(file).__name__}"
+            )
+    return checked
+
+
+def _filename(file: FileLike) -> str:
+    return file.filename if isinstance(file, File) else os.path.basename(os.fspath(file))
+
+
+#: Types guessed from file names, the same in every Xpo Feedback client (``mimetypes``
+#: varies by system: it doesn't know ``.log`` on Windows, for one).
+_CONTENT_TYPES = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+    ".webp": "image/webp", ".txt": "text/plain", ".log": "text/plain", ".csv": "text/csv",
+    ".json": "application/json", ".xml": "application/xml", ".zip": "application/zip",
+    ".gz": "application/gzip", ".pdf": "application/pdf", ".mp4": "video/mp4",
+    ".wav": "audio/wav",
+}
+
+
+def _guess_type(filename: str) -> Optional[str]:
+    ext = os.path.splitext(filename)[1].lower()
+    return _CONTENT_TYPES.get(ext) or mimetypes.guess_type(filename)[0]
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -52,7 +167,8 @@ class FeedbackClient:
     """Sends feedback, support requests, errors and analytics to the Feedback Center.
 
     Methods a user directly triggers (``send_feedback``, ``request_support``,
-    ``key_info``) raise :class:`FeedbackError` on failure so your UI can react.
+    ``upload_attachment``, ``key_info``) raise :class:`FeedbackError` on failure so
+    your UI can react.
     Telemetry methods (``capture_exception``, ``capture_message``, ``track``)
     never raise: reporting must never break your application.
     """
@@ -66,6 +182,7 @@ class FeedbackClient:
         environment: Optional[str] = None,
         context: Optional[Dict[str, Any]] = None,
         timeout: float = 5.0,
+        upload_timeout: float = 120.0,
         retries: int = 2,
         max_breadcrumbs: int = 50,
         analytics_batch_size: int = 20,
@@ -79,6 +196,7 @@ class FeedbackClient:
         self.release = release
         self.environment = environment
         self.timeout = timeout
+        self.upload_timeout = upload_timeout
         self.retries = retries
         self.user: Optional[User] = None
         self.anonymous_id = anonymous_id or uuid.uuid4().hex
@@ -106,22 +224,31 @@ class FeedbackClient:
 
     # ------------------------------------------------------------------ transport
 
-    def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Any:
-        data = json.dumps(body, default=str).encode() if body is not None else None
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        *,
+        raw: Optional[bytes] = None,
+        content_type: str = "application/json",
+        timeout: Optional[float] = None,
+    ) -> Any:
+        data = json.dumps(body, default=str).encode() if body is not None else raw
         req = urlrequest.Request(
             f"{self.base_url}/v1{path}",
             data=data,
             method=method,
             headers={
                 "Authorization": f"Bearer {self.key}",
-                "Content-Type": "application/json",
+                "Content-Type": content_type,
                 "User-Agent": _SDK,
             },
         )
         attempt = 0
         while True:
             try:
-                with urlrequest.urlopen(req, timeout=self.timeout) as resp:
+                with urlrequest.urlopen(req, timeout=timeout or self.timeout) as resp:
                     raw = resp.read()
                     return json.loads(raw) if raw else None
             except urlerror.HTTPError as exc:
@@ -174,8 +301,15 @@ class FeedbackClient:
         user: Optional[User] = None,
         context: Optional[Dict[str, Any]] = None,
         metadata: Optional[Dict[str, Any]] = None,
-    ) -> str:
-        """Send end-user feedback. ``rating`` is 1–5. Returns the ticket id."""
+        attachments: Iterable[FileLike] = (),
+    ) -> SentItem:
+        """Send end-user feedback. ``rating`` is 1–5. Returns the ticket id.
+
+        ``attachments`` are uploaded once the feedback is stored. A file that fails is
+        listed in the result's ``failed_attachments`` instead of raising, because the
+        feedback itself was sent.
+        """
+        files = _check_files(attachments)
         body = {
             "message": message,
             "category": category,
@@ -184,7 +318,8 @@ class FeedbackClient:
             "context": self._merge_context(context),
             "metadata": metadata or {},
         }
-        return self._request("POST", "/feedback", body)["id"]
+        ticket_id = self._request("POST", "/feedback", body)["id"]
+        return self._upload_all("feedback", ticket_id, files)
 
     def request_support(
         self,
@@ -195,8 +330,13 @@ class FeedbackClient:
         user: Optional[User] = None,
         context: Optional[Dict[str, Any]] = None,
         metadata: Optional[Dict[str, Any]] = None,
-    ) -> str:
-        """Open a support request. Include the user's email so Xpo can reply."""
+        attachments: Iterable[FileLike] = (),
+    ) -> SentItem:
+        """Open a support request. Include the user's email so Xpo can reply.
+
+        ``attachments`` work as in :meth:`send_feedback`.
+        """
+        files = _check_files(attachments)
         body = {
             "subject": subject,
             "message": message,
@@ -205,7 +345,49 @@ class FeedbackClient:
             "context": self._merge_context(context),
             "metadata": metadata or {},
         }
-        return self._request("POST", "/support", body)["id"]
+        ticket_id = self._request("POST", "/support", body)["id"]
+        return self._upload_all("support", ticket_id, files)
+
+    # ------------------------------------------------------------------ attachments
+
+    def upload_attachment(self, target: str, item_id: str, file: FileLike) -> Attachment:
+        """Attach a file to an item this key sent, using the id it returned.
+
+        ``target`` is ``"feedback"``, ``"support"`` or ``"errors"`` (with the event id
+        ``capture_exception`` returned). The key needs the ``attachments`` capability.
+        Raises :class:`FeedbackError`.
+        """
+        if target not in ("feedback", "support", "errors"):
+            raise ValueError("target must be 'feedback', 'support' or 'errors'")
+        (checked,) = _check_files([file])
+        f = checked if isinstance(checked, File) else File.from_path(checked)
+        data, content_type = f._encoded()
+        query = urlparse.urlencode({"filename": f.filename})
+        path = f"/{target}/{urlparse.quote(str(item_id), safe='')}/attachments?{query}"
+        stored = self._request(
+            "POST", path, raw=data, content_type=content_type, timeout=self.upload_timeout
+        )
+        return Attachment(
+            id=stored["id"],
+            filename=stored["filename"],
+            content_type=stored["content_type"],
+            size=stored["size"],
+            sha256=stored["sha256"],
+        )
+
+    def _upload_all(self, target: str, item_id: str, files: Iterable[FileLike]) -> SentItem:
+        stored: List[Attachment] = []
+        failed: List[FailedAttachment] = []
+        # One at a time: the server counts files per item and rate-limits uploads.
+        for file in files:
+            name = _filename(file)
+            try:
+                stored.append(self.upload_attachment(target, item_id, file))
+            except FeedbackError as exc:
+                failed.append(FailedAttachment(name, exc))
+            except OSError as exc:  # the file couldn't be read
+                failed.append(FailedAttachment(name, FeedbackError(f"Could not read {name}: {exc}")))
+        return SentItem(item_id, stored, failed)
 
     # ------------------------------------------------------------------ errors
 
@@ -236,10 +418,12 @@ class FeedbackClient:
         user: Optional[User] = None,
         context: Optional[Dict[str, Any]] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        attachments: Iterable[FileLike] = (),
     ) -> Optional[str]:
         """Report an exception (defaults to the one currently being handled).
 
-        Returns the event id, or ``None`` if it couldn't be sent.
+        Returns the event id, or ``None`` if it couldn't be sent. ``attachments`` (a
+        log, a save file) are uploaded afterwards; a file that fails is only logged.
         """
         if exc is None:
             exc = sys.exc_info()[1]
@@ -257,6 +441,7 @@ class FeedbackClient:
             user,
             context,
             metadata,
+            attachments,
         )
 
     def capture_message(
@@ -268,6 +453,7 @@ class FeedbackClient:
         user: Optional[User] = None,
         context: Optional[Dict[str, Any]] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        attachments: Iterable[FileLike] = (),
     ) -> Optional[str]:
         """Report a notable condition that isn't an exception."""
         return self._send_error(
@@ -279,6 +465,7 @@ class FeedbackClient:
             user,
             context,
             metadata,
+            attachments,
         )
 
     def _send_error(
@@ -287,6 +474,7 @@ class FeedbackClient:
         user: Optional[User],
         context: Optional[Dict[str, Any]],
         metadata: Optional[Dict[str, Any]],
+        attachments: Iterable[FileLike] = (),
     ) -> Optional[str]:
         body = {
             **payload,
@@ -299,10 +487,17 @@ class FeedbackClient:
             "metadata": metadata or {},
         }
         try:
-            return self._request("POST", "/errors", body)["id"]
+            event_id = self._request("POST", "/errors", body)["id"]
         except Exception as exc:  # never let reporting crash the app
             log.warning("Could not report error to Feedback Center: %s", exc)
             return None
+        try:
+            sent = self._upload_all("errors", event_id, _check_files(attachments))
+            for failed in sent.failed_attachments:
+                log.warning("Could not attach %s to the error report: %s", failed.filename, failed.error)
+        except Exception as exc:
+            log.warning("Could not attach files to the error report: %s", exc)
+        return event_id
 
     def install_excepthook(self) -> None:
         """Report uncaught exceptions (main thread and other threads) as fatal errors."""
